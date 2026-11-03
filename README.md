@@ -1,3 +1,5 @@
+4170b017-8638-42f7-bf14-122f7de86b06
+
 ## Comando para p zsh
 
 ```sh
