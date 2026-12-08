@@ -1,4 +1,96 @@
-4170b017-8638-42f7-bf14-122f7de86b06
+# 🐞 [BUG] Restaurar `InitReservasETLJobUseCase`: o job Glue de reservas não é mais iniciado
+
+## Contexto
+
+Em uma alteração anterior do serviço, a classe `InitReservasETLJobUseCase` (`app/src/use_case/init_reservas_etl_job_use_case.py`) foi removida por engano. Essa classe inicia o job Glue de ETL de reservas quando um novo objeto chega no S3.
+
+Com a remoção, o fluxo **S3 (ObjectCreated) → Lambda → Glue** parou de disparar o job. Os arquivos novos de reservas (transação `zmm124`, origem `sap`) ficam parados no bucket e não são processados.
+
+A correção foi entregue no PR **#148** (`release/v0.9.0` → `main`).
+
+## Descrição do Bug
+
+| Item | Detalhe |
+|---|---|
+| **Comportamento atual** | Ao receber o evento `s3:ObjectCreated`, a Lambda não chama o job Glue de reservas, porque o use case não existe mais. |
+| **Comportamento esperado** | Para cada objeto criado, a Lambda inicia o job Glue configurado em `GLUE_RESERVAS_JOB_NAME`, passando o caminho S3 do arquivo e os parâmetros de negócio. |
+| **Causa raiz** | A classe `InitReservasETLJobUseCase` e o registro dela na injeção de dependência foram removidos em uma alteração anterior. |
+| **Impacto** | Os dados de reservas não são processados (atraso ou ausência de dados para os consumidores downstream). |
+| **Severidade** | Alta: quebra o fluxo principal de ingestão. |
+
+## Solução Aplicada
+
+1. Recriamos `InitReservasETLJobUseCase` com a seguinte configuração:
+   - `worker_type`: `G.1X`
+   - `number_of_workers`: `4`
+   - Argumentos do job:
+     - `--s3_path`: `s3://{bucket_name}/{object_key}`
+     - `--transacao`: `zmm124`
+     - `--sistema_origem`: `sap`
+   - O nome do job vem da variável de ambiente `GLUE_RESERVAS_JOB_NAME`.
+2. Instrumentamos o método `execute` com tracing do Datadog: `@tracer.wrap("execute", service="InitReservasETLJobUseCase")`.
+3. Registramos novamente o use case em `dependency_injection.py` e o ligamos ao `lambda_function.py`.
+4. Adicionamos o teste unitário `tests/test_init_reservas_etl_job_use_case.py`.
+5. Adicionamos o evento local `local/events/s3_output_object_created_event.json` para validação manual.
+
+---
+
+## ✅ Critérios de Aceite
+
+**CA1: Disparo do job**
+- **Dado** que um objeto é criado no bucket monitorado,
+- **Quando** a Lambda processa o evento `s3:ObjectCreated`,
+- **Então** o job Glue definido em `GLUE_RESERVAS_JOB_NAME` deve ser iniciado.
+
+**CA2: Parâmetros corretos**
+- **Dado** que o job foi iniciado,
+- **Então** ele deve receber `--s3_path` com o caminho completo do objeto, `--transacao=zmm124` e `--sistema_origem=sap`,
+- **E** deve rodar com `worker_type=G.1X` e `number_of_workers=4`.
+
+**CA3: Observabilidade**
+- **Dado** que o use case foi executado,
+- **Então** deve existir um span `execute` do serviço `InitReservasETLJobUseCase` no Datadog, ligado ao trace da Lambda.
+
+**CA4: Testes**
+- Os testes unitários do use case devem validar a montagem do `s3_path` e os argumentos enviados ao `glue_handler.start_configured_job`.
+- A suíte completa (`test_glue_handler`, `test_lambda_handler`, `test_observability_metrics` e o novo teste) deve passar.
+
+**CA5: Não regressão**
+- Os demais fluxos da Lambda devem continuar funcionando sem alteração de comportamento.
+
+---
+
+## 📋 Definition of Ready (DoR)
+
+- [ ] Bug reproduzido: evento S3 recebido sem job Glue iniciado.
+- [ ] Causa raiz identificada (remoção da classe e do registro na DI).
+- [ ] Parâmetros do job confirmados: worker type, número de workers, transação e sistema de origem.
+- [ ] Variável `GLUE_RESERVAS_JOB_NAME` confirmada em todos os ambientes (dev/hom/prod).
+- [ ] Permissão IAM `glue:StartJobRun` da Lambda confirmada.
+- [ ] Critérios de aceite revisados e acordados com o time.
+- [ ] Estimativa feita e item priorizado na sprint.
+
+## 🏁 Definition of Done (DoD)
+
+- [ ] Código da classe restaurado e registrado na injeção de dependência.
+- [ ] Testes unitários escritos e passando no pipeline, sem queda de cobertura.
+- [ ] Teste local executado com `s3_output_object_created_event.json`.
+- [ ] PR #148 revisado e aprovado (code review).
+- [ ] Pipeline de CI/CD verde e deploy feito em homologação.
+- [ ] Validação em homologação: arquivo de teste no S3 iniciou o job Glue com os argumentos corretos.
+- [ ] Trace do `InitReservasETLJobUseCase` visível no Datadog.
+- [ ] Deploy feito em produção e primeiro processamento real validado.
+- [ ] Arquivos acumulados durante o período do bug identificados e reprocessados, se necessário.
+- [ ] README ou CLAUDE.md atualizado, se houver mudança relevante.
+
+---
+
+## ⚠️ Riscos e Observações
+
+- **Arquivos não processados:** os arquivos que chegaram no S3 enquanto o bug estava ativo não disparam o job de novo sozinhos. É preciso levantar esse intervalo e reprocessar os arquivos manualmente, ou reenviar os eventos.
+- **Variável de ambiente ausente:** `os.environ.get("GLUE_RESERVAS_JOB_NAME")` retorna `None` se a variável não existir, e o erro só aparece na chamada ao Glue. Vale considerar um *fail fast* com mensagem clara, em uma história separada.
+- **Prevenção:** recomendo um teste de integração ou contrato que garanta que o evento S3 sempre resulta em uma chamada ao Glue. Assim, uma remoção como essa quebra o pipeline em vez de chegar em produção.
+
 
 ## Comando para p zsh
 
